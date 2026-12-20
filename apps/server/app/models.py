@@ -14,12 +14,18 @@ class Role(StrEnum):
     ASSISTANT = "assistant"
 
 
+class MessageStatus(StrEnum):
+    COMPLETE = "complete"
+    STOPPED = "stopped"  # the user stopped the reply part-way
+    ERROR = "error"  # generation failed; see Message.error
+
+
 class Conversation(Base):
     __tablename__ = "conversations"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     title: Mapped[str] = mapped_column(String(200), default="New conversation")
-    # Name of the LLM to use for this conversation (e.g. an Ollama model tag). Unused for now.
+    # The Ollama model tag used for new replies in this conversation.
     model: Mapped[str | None] = mapped_column(String(100))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
@@ -38,6 +44,9 @@ class Message(Base):
     __tablename__ = "messages"
     __table_args__ = (
         CheckConstraint("role IN ('system', 'user', 'assistant')", name="ck_messages_role"),
+        CheckConstraint(
+            "status IN ('complete', 'stopped', 'error')", name="ck_messages_status"
+        ),
         Index("ix_messages_conversation_created", "conversation_id", "created_at"),
     )
 
@@ -47,6 +56,13 @@ class Message(Base):
     )
     role: Mapped[str] = mapped_column(String(16))
     content: Mapped[str] = mapped_column(Text)
+    # For assistant replies: the model that wrote it and its reasoning, if it shared any.
+    model: Mapped[str | None] = mapped_column(String(100))
+    thinking: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(
+        String(16), default=MessageStatus.COMPLETE, server_default=MessageStatus.COMPLETE.value
+    )
+    error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.clock_timestamp()
     )

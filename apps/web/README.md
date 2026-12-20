@@ -4,14 +4,15 @@ A ChatGPT-style chat UI (Next.js 16, React 19, Tailwind 4) for open-weight model
 
 ## Run it
 
+The UI needs the API server in `../server` (which talks to Ollama) to be running.
+
 ```powershell
-ollama serve                 # if Ollama isn't already running (default http://localhost:11434)
-ollama pull gemma4:e4b       # or any chat model
 npm install
 npm run dev                  # http://localhost:3000
 ```
 
-Set `OLLAMA_URL` in `.env.local` if Ollama runs somewhere else (see `.env.example`).
+Set `NEXT_PUBLIC_API_URL` in `.env.local` if the API server isn't on `http://localhost:8000`
+(see `.env.example`).
 
 ## What it does
 
@@ -26,20 +27,21 @@ Set `OLLAMA_URL` in `.env.local` if Ollama runs somewhere else (see `.env.exampl
 ## How it works
 
 ```
-Browser ──► /api/models ──► Ollama GET  /api/tags
-        ──► /api/chat   ──► Ollama POST /api/chat (stream: true)
-            ◄── newline-delimited JSON, passed straight through
+Browser ──► FastAPI server (apps/server) ──► Ollama
+            /api/v1/conversations…           /api/chat (streamed)
+            /api/v1/models                   /api/tags
 ```
 
-The browser never talks to Ollama directly. The two route handlers in `src/app/api/` proxy to it,
-which keeps Ollama off the public network and avoids CORS. Pressing Stop aborts the fetch, and the
-abort is forwarded so Ollama stops generating too.
+The browser calls the API server directly; the server allows this origin through CORS. Chats are
+stored in Postgres by the server, so they're the same in any browser. A reply streams back as
+newline-delimited JSON, and the server saves it when it finishes, fails or is stopped. Pressing
+Stop aborts the request, and the server then stops Ollama and keeps the partial reply.
 
-**Chats are stored in the browser's localStorage for now.** All storage goes through
-`src/lib/storage.ts` and `src/lib/chat-store.ts`, and the types in `src/lib/types.ts` mirror the
-FastAPI backend in `../server`. To switch to the backend later, replace that storage module with
-calls to `/api/v1/conversations`, and move reply generation into the backend's
-`POST /conversations/{id}/messages` endpoint.
+- `src/lib/api.ts` is the typed API client: requests, snake_case to camelCase, and the event stream.
+- `src/lib/chat-store.ts` caches what the server returned, so a reply keeps streaming if you
+  switch chats.
+- `src/components/chat-provider.tsx` holds the actions: send, stop, regenerate, rename and delete.
+  Rename and delete update the screen first, then reload from the server if the request fails.
 
 ## Layout
 
@@ -49,16 +51,14 @@ src/
     layout.tsx            shell: provider, sidebar, main
     page.tsx              new chat
     c/[id]/page.tsx       an existing chat
-    api/chat/route.ts     streams a reply from Ollama
-    api/models/route.ts   lists installed models
   components/
-    chat-provider.tsx     state: chats, models, sending, streaming, stop and regenerate
+    chat-provider.tsx     state and actions: chats, models, send, stop, regenerate
     chat-view.tsx         header, message list, empty state, scrolling
     message-item.tsx      one message: markdown, code blocks, thinking, actions
     composer.tsx          auto-growing prompt box (Enter sends, Shift+Enter for a new line)
     model-picker.tsx
     sidebar.tsx
-  lib/                    types, storage, server-side Ollama config
+  lib/                    API client, cache, types, preferences
 ```
 
 > This project has `cacheComponents` on. Reading route params or calling navigation hooks must

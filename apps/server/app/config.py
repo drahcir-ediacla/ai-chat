@@ -14,6 +14,10 @@ class Settings(BaseSettings):
     test_database_url: str = "postgresql+asyncpg://chatbot:chatbot@localhost:5433/chatbot_test"
     cors_origins: Annotated[list[str], NoDecode] = []
 
+    ollama_url: str = "http://localhost:11434"
+    # Used when neither the request nor the conversation names a model.
+    default_model: str | None = None
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def split_origins(cls, value: object) -> object:

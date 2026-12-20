@@ -11,15 +11,21 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { chatStore, SERVER_SNAPSHOT } from "@/lib/chat-store";
-import { loadSelectedModel, saveSelectedModel } from "@/lib/storage";
+import { api, ApiError, toMessage, type ReplyEvent } from "@/lib/api";
+import { chatStore } from "@/lib/chat-store";
+import { loadSelectedModel, saveSelectedModel } from "@/lib/preferences";
 import type { Conversation, Message, ModelInfo } from "@/lib/types";
 
 interface ChatContextValue {
   /** Most recently active first. */
   conversations: Conversation[];
-  /** False until conversations have been read from storage. */
-  ready: boolean;
+  /** "loading" until the conversation list has been fetched from the server. */
+  status: "loading" | "ready" | "error";
+  error?: string;
+  reload: () => void;
+  /** Fetches a conversation's messages if they haven't been loaded yet. */
+  openConversation: (id: string) => void;
+  isMissing: (id: string) => boolean;
 
   models: ModelInfo[];
   modelsError: string | null;
@@ -30,8 +36,8 @@ interface ChatContextValue {
 
   /** Id of the conversation currently receiving a reply, if any. */
   streamingId: string | null;
-  /** Sends a user message (creating a conversation when id is null) and returns its id. */
-  sendMessage: (conversationId: string | null, text: string) => string | null;
+  /** Sends a user message, creating a conversation when id is null. Resolves to its id. */
+  sendMessage: (conversationId: string | null, text: string) => Promise<string | null>;
   stop: () => void;
   regenerate: (conversationId: string) => void;
   renameConversation: (id: string, title: string) => void;
@@ -58,29 +64,62 @@ function titleFrom(text: string): string {
   return firstLine.length > 60 ? `${firstLine.slice(0, 57).trimEnd()}…` : firstLine || "New chat";
 }
 
-function patchMessage(conversationId: string, messageId: string, patch: Partial<Message>) {
-  chatStore.update(
-    (cs) =>
-      cs.map((c) =>
-        c.id !== conversationId
-          ? c
-          : { ...c, messages: c.messages.map((m) => (m.id === messageId ? { ...m, ...patch } : m)) },
-      ),
-    false,
-  );
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : "Something went wrong";
+}
+
+function placeholderReply(): Message {
+  return {
+    id: `pending-${crypto.randomUUID()}`,
+    role: "assistant",
+    content: "",
+    status: "streaming",
+    createdAt: new Date().toISOString(),
+  };
 }
 
 export function ChatProvider({ children }: { children: ReactNode }) {
-  const snapshot = useSyncExternalStore(
-    chatStore.subscribe,
-    chatStore.getSnapshot,
-    chatStore.getServerSnapshot,
-  );
-  const ready = snapshot !== SERVER_SNAPSHOT;
+  const state = useSyncExternalStore(chatStore.subscribe, chatStore.getSnapshot, chatStore.getServerSnapshot);
   const conversations = useMemo(
-    () => [...snapshot].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
-    [snapshot],
+    () => [...state.conversations].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    [state.conversations],
   );
+
+  // ----- loading -----
+  const loadList = useCallback(() => {
+    api
+      .listConversations()
+      .then((list) => {
+        // Keep messages already loaded (and any reply that is streaming right now).
+        const loaded = new Map(chatStore.getSnapshot().conversations.map((c) => [c.id, c.messages]));
+        chatStore.set({
+          status: "ready",
+          error: undefined,
+          conversations: list.map((c) => ({ ...c, messages: loaded.get(c.id) })),
+        });
+      })
+      .catch((err) => chatStore.set({ status: "error", error: errorText(err) }));
+  }, []);
+
+  useEffect(() => {
+    loadList();
+  }, [loadList]);
+
+  const opening = useRef(new Set<string>());
+  const openConversation = useCallback((id: string) => {
+    if (chatStore.get(id)?.messages || opening.current.has(id) || chatStore.getSnapshot().missing.has(id)) return;
+    opening.current.add(id);
+    api
+      .getConversation(id)
+      .then((c) => chatStore.upsert(c))
+      .catch((err) => {
+        if (err instanceof ApiError && (err.status === 404 || err.status === 422)) chatStore.markMissing(id);
+        else chatStore.set({ status: "error", error: errorText(err) });
+      })
+      .finally(() => opening.current.delete(id));
+  }, []);
+
+  const isMissing = useCallback((id: string) => state.missing.has(id), [state.missing]);
 
   // ----- models -----
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -91,14 +130,13 @@ export function ChatProvider({ children }: { children: ReactNode }) {
 
   // Only sets state from promise callbacks, so it's safe to call from an effect.
   const loadModels = useCallback(() => {
-    fetch("/api/models")
-      .then(async (res) => {
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error ?? `Request failed (${res.status})`);
-        setModels(data.models);
-        setModelsError(data.models.length ? null : 'No models installed. Run "ollama pull gemma3" to get one.');
+    api
+      .listModels()
+      .then((list) => {
+        setModels(list);
+        setModelsError(list.length ? null : 'No models installed. Run "ollama pull gemma4:e4b" to get one.');
       })
-      .catch((err: Error) => setModelsError(err.message))
+      .catch((err) => setModelsError(errorText(err)))
       .finally(() => setModelsLoading(false));
   }, []);
 
@@ -110,6 +148,13 @@ export function ChatProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     loadModels();
   }, [loadModels]);
+
+  /** Retry after the server was unreachable: reload chats and models. */
+  const reload = useCallback(() => {
+    chatStore.set({ status: "loading", error: undefined });
+    loadList();
+    refreshModels();
+  }, [loadList, refreshModels]);
 
   const preferred = chosenModel ?? savedModel;
   const model =
@@ -126,144 +171,132 @@ export function ChatProvider({ children }: { children: ReactNode }) {
   const [streamingId, setStreamingId] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  const generate = useCallback(async (conversationId: string, modelName: string) => {
-    const conversation = chatStore.get(conversationId);
-    if (!conversation) return;
+  /**
+   * Shows a reply arriving. `pendingUserId` is the temporary id of the optimistic user
+   * message (chat only), swapped for the stored one when the server confirms it.
+   */
+  const receive = useCallback(
+    async (
+      conversationId: string,
+      start: (signal: AbortSignal) => AsyncGenerator<ReplyEvent>,
+      pendingUserId: string | null,
+    ) => {
+      const reply = placeholderReply();
+      let replyId = reply.id;
+      chatStore.patchMessages(conversationId, (ms) => [...ms, reply]);
 
-    // Failed replies with no text are left out of the history sent to the model.
-    const history = conversation.messages
-      .filter((m) => m.content.trim() !== "")
-      .map(({ role, content }) => ({ role, content }));
+      const patchReply = (patch: Partial<Message> | ((m: Message) => Message)) =>
+        chatStore.patchMessages(conversationId, (ms) =>
+          ms.map((m) => (m.id !== replyId ? m : typeof patch === "function" ? patch(m) : { ...m, ...patch })),
+        );
 
-    const assistant: Message = {
-      id: crypto.randomUUID(),
-      role: "assistant",
-      content: "",
-      createdAt: new Date().toISOString(),
-    };
-    chatStore.update((cs) =>
-      cs.map((c) => (c.id === conversationId ? { ...c, messages: [...c.messages, assistant] } : c)),
-    );
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setStreamingId(conversationId);
 
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setStreamingId(conversationId);
-
-    let content = "";
-    let thinking = "";
-    try {
-      const res = await fetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: modelName, messages: history }),
-        signal: controller.signal,
-      });
-      if (!res.ok || !res.body) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error ?? `Request failed (${res.status})`);
-      }
-
-      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-      let buffer = "";
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += value;
-        let newline: number;
-        while ((newline = buffer.indexOf("\n")) >= 0) {
-          const line = buffer.slice(0, newline).trim();
-          buffer = buffer.slice(newline + 1);
-          if (!line) continue;
-          const chunk = JSON.parse(line);
-          if (chunk.error) throw new Error(chunk.error);
-          content += chunk.message?.content ?? "";
-          thinking += chunk.message?.thinking ?? "";
+      try {
+        for await (const event of start(controller.signal)) {
+          if (event.type === "start") {
+            if (event.user_message && pendingUserId) {
+              const stored = toMessage(event.user_message);
+              chatStore.patchMessages(conversationId, (ms) => ms.map((m) => (m.id === pendingUserId ? stored : m)));
+            }
+            patchReply({ id: event.assistant_message_id });
+            replyId = event.assistant_message_id;
+          } else if (event.type === "delta") {
+            patchReply((m) => ({
+              ...m,
+              content: m.content + (event.content ?? ""),
+              thinking: event.thinking ? (m.thinking ?? "") + event.thinking : m.thinking,
+            }));
+          } else if (event.message) {
+            patchReply(toMessage(event.message));
+          } else if (event.type === "error") {
+            patchReply({ status: "error", error: event.error });
+          } else {
+            patchReply({ status: "complete" });
+          }
         }
-        patchMessage(conversationId, assistant.id, { content, thinking: thinking || undefined });
+      } catch (err) {
+        if (controller.signal.aborted) patchReply({ status: "stopped" });
+        else patchReply({ status: "error", error: errorText(err) });
+      } finally {
+        abortRef.current = null;
+        setStreamingId(null);
+        chatStore.patchConversation(conversationId, (c) => ({ ...c, updatedAt: new Date().toISOString() }));
       }
-    } catch (err) {
-      if (controller.signal.aborted) {
-        patchMessage(conversationId, assistant.id, { stopped: true });
-      } else {
-        patchMessage(conversationId, assistant.id, {
-          content,
-          error: err instanceof Error ? err.message : "Something went wrong",
-        });
-      }
-    } finally {
-      abortRef.current = null;
-      setStreamingId(null);
-      chatStore.update(
-        (cs) =>
-          cs.map((c) => (c.id === conversationId ? { ...c, updatedAt: new Date().toISOString() } : c)),
-      );
-    }
-  }, []);
+    },
+    [],
+  );
 
   const sendMessage = useCallback(
-    (conversationId: string | null, text: string): string | null => {
-      const trimmed = text.trim();
-      if (!trimmed || !model || abortRef.current) return null;
+    async (conversationId: string | null, text: string): Promise<string | null> => {
+      const content = text.trim();
+      if (!content || !model || abortRef.current) return null;
 
-      const now = new Date().toISOString();
-      const userMessage: Message = { id: crypto.randomUUID(), role: "user", content: trimmed, createdAt: now };
       let id = conversationId;
-
-      if (id && chatStore.get(id)) {
-        chatStore.update((cs) =>
-          cs.map((c) =>
-            c.id === id ? { ...c, model, updatedAt: now, messages: [...c.messages, userMessage] } : c,
-          ),
-        );
-      } else {
-        id = crypto.randomUUID();
-        const conversation: Conversation = {
-          id,
-          title: titleFrom(trimmed),
-          model,
-          messages: [userMessage],
-          createdAt: now,
-          updatedAt: now,
-        };
-        chatStore.update((cs) => [conversation, ...cs]);
+      if (!id) {
+        try {
+          const created = await api.createConversation({ title: titleFrom(content), model });
+          chatStore.upsert(created);
+          id = created.id;
+        } catch (err) {
+          chatStore.set({ status: "error", error: errorText(err) });
+          return null;
+        }
       }
 
-      void generate(id, model);
+      const pending: Message = {
+        id: `pending-${crypto.randomUUID()}`,
+        role: "user",
+        content,
+        status: "complete",
+        createdAt: new Date().toISOString(),
+      };
+      const conversationIdFinal = id;
+      chatStore.patchConversation(id, (c) => ({
+        ...c,
+        model,
+        updatedAt: pending.createdAt,
+        messages: [...(c.messages ?? []), pending],
+      }));
+      void receive(conversationIdFinal, (signal) => api.chat(conversationIdFinal, { content, model }, signal), pending.id);
       return id;
     },
-    [model, generate],
+    [model, receive],
   );
 
   const stop = useCallback(() => abortRef.current?.abort(), []);
 
   const regenerate = useCallback(
     (conversationId: string) => {
-      const conversation = chatStore.get(conversationId);
-      if (!conversation || !model || abortRef.current) return;
-      const lastUser = conversation.messages.findLastIndex((m) => m.role === "user");
+      const messages = chatStore.get(conversationId)?.messages;
+      if (!messages || !model || abortRef.current) return;
+      const lastUser = messages.findLastIndex((m) => m.role === "user");
       if (lastUser < 0) return;
-      chatStore.update((cs) =>
-        cs.map((c) =>
-          c.id === conversationId ? { ...c, model, messages: c.messages.slice(0, lastUser + 1) } : c,
-        ),
-      );
-      void generate(conversationId, model);
+      chatStore.patchConversation(conversationId, (c) => ({ ...c, model, messages: messages.slice(0, lastUser + 1) }));
+      void receive(conversationId, (signal) => api.regenerate(conversationId, { model }, signal), null);
     },
-    [model, generate],
+    [model, receive],
   );
 
-  const renameConversation = useCallback((id: string, title: string) => {
-    const clean = title.trim();
-    if (!clean) return;
-    chatStore.update((cs) => cs.map((c) => (c.id === id ? { ...c, title: clean.slice(0, 200) } : c)));
-  }, []);
+  const renameConversation = useCallback(
+    (id: string, title: string) => {
+      const clean = title.trim().slice(0, 200);
+      if (!clean) return;
+      chatStore.patchConversation(id, (c) => ({ ...c, title: clean }));
+      api.updateConversation(id, { title: clean }).catch(loadList);
+    },
+    [loadList],
+  );
 
   const deleteConversation = useCallback(
     (id: string) => {
       if (streamingId === id) abortRef.current?.abort();
-      chatStore.update((cs) => cs.filter((c) => c.id !== id));
+      chatStore.remove(id);
+      api.deleteConversation(id).catch(loadList);
     },
-    [streamingId],
+    [streamingId, loadList],
   );
 
   // ----- layout -----
@@ -272,7 +305,11 @@ export function ChatProvider({ children }: { children: ReactNode }) {
 
   const value: ChatContextValue = {
     conversations,
-    ready,
+    status: state.status,
+    error: state.error,
+    reload,
+    openConversation,
+    isMissing,
     models,
     modelsError,
     modelsLoading,

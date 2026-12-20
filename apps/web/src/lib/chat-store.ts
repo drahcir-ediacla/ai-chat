@@ -1,61 +1,71 @@
-import type { Conversation } from "./types";
-import { loadConversations, saveConversations } from "./storage";
+import type { Conversation, Message } from "./types";
 
 /**
- * A tiny external store for conversations, read with React's useSyncExternalStore.
- * On the server (and during hydration) it reports SERVER_SNAPSHOT, so the UI can
- * tell "not loaded yet" apart from "no conversations".
+ * In-memory cache of what the server has told us, read with React's useSyncExternalStore.
+ * Streaming updates go through here so they don't depend on component lifetimes
+ * (navigating away mid-reply doesn't lose it).
  */
-export const SERVER_SNAPSHOT: Conversation[] = [];
+export interface ChatState {
+  status: "loading" | "ready" | "error";
+  error?: string;
+  conversations: Conversation[];
+  /** Ids the server said don't exist. */
+  missing: ReadonlySet<string>;
+}
 
-let state: Conversation[] | null = null;
+const INITIAL: ChatState = { status: "loading", conversations: [], missing: new Set() };
+
+let state: ChatState = INITIAL;
 const listeners = new Set<() => void>();
-
-function current(): Conversation[] {
-  if (state === null) state = loadConversations();
-  return state;
-}
-
-function emit() {
-  for (const listener of listeners) listener();
-}
 
 export const chatStore = {
   subscribe(listener: () => void) {
     listeners.add(listener);
-    // Keep tabs in sync: another tab saved, so reload.
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === null || e.key.startsWith("chatbot.conversations")) {
-        state = loadConversations();
-        emit();
-      }
-    };
-    window.addEventListener("storage", onStorage);
     return () => {
       listeners.delete(listener);
-      window.removeEventListener("storage", onStorage);
     };
   },
 
-  getSnapshot: current,
-
-  getServerSnapshot: () => SERVER_SNAPSHOT,
+  getSnapshot: () => state,
+  getServerSnapshot: () => INITIAL,
 
   get(id: string): Conversation | undefined {
-    return current().find((c) => c.id === id);
+    return state.conversations.find((c) => c.id === id);
   },
 
-  /**
-   * Apply a change. Pass persist=false for high-frequency updates (streaming tokens)
-   * and call persist() once at the end.
-   */
-  update(fn: (conversations: Conversation[]) => Conversation[], persist = true) {
-    state = fn(current());
-    if (persist) saveConversations(state);
-    emit();
+  set(patch: Partial<ChatState>) {
+    state = { ...state, ...patch };
+    for (const listener of listeners) listener();
   },
 
-  persist() {
-    saveConversations(current());
+  updateConversations(fn: (conversations: Conversation[]) => Conversation[]) {
+    chatStore.set({ conversations: fn(state.conversations) });
+  },
+
+  /** Adds or replaces a conversation, keeping already-loaded messages unless new ones are given. */
+  upsert(conversation: Conversation) {
+    chatStore.updateConversations((cs) => {
+      const existing = cs.find((c) => c.id === conversation.id);
+      if (!existing) return [conversation, ...cs];
+      return cs.map((c) =>
+        c.id === conversation.id ? { ...conversation, messages: conversation.messages ?? c.messages } : c,
+      );
+    });
+  },
+
+  patchConversation(id: string, fn: (c: Conversation) => Conversation) {
+    chatStore.updateConversations((cs) => cs.map((c) => (c.id === id ? fn(c) : c)));
+  },
+
+  patchMessages(id: string, fn: (messages: Message[]) => Message[]) {
+    chatStore.patchConversation(id, (c) => ({ ...c, messages: fn(c.messages ?? []) }));
+  },
+
+  remove(id: string) {
+    chatStore.updateConversations((cs) => cs.filter((c) => c.id !== id));
+  },
+
+  markMissing(id: string) {
+    chatStore.set({ missing: new Set([...state.missing, id]) });
   },
 };

@@ -94,12 +94,14 @@ function ActionButton({ label, onClick, children }: { label: string; onClick: ()
 
 interface MessageItemProps {
   message: Message;
-  streaming: boolean;
+  /** The latest reply in the chat: shows its actions without hovering, and can be regenerated. */
   isLast: boolean;
+  /** False while another reply is streaming or no model is available. */
+  canRegenerate: boolean;
   onRegenerate: () => void;
 }
 
-export function MessageItem({ message, streaming, isLast, onRegenerate }: MessageItemProps) {
+export function MessageItem({ message, isLast, canRegenerate, onRegenerate }: MessageItemProps) {
   const { copied, copy } = useCopy();
 
   if (message.role === "user") {
@@ -117,6 +119,7 @@ export function MessageItem({ message, streaming, isLast, onRegenerate }: Messag
     );
   }
 
+  const streaming = message.status === "streaming";
   const waiting = streaming && !message.content && !message.thinking;
 
   return (
@@ -133,12 +136,12 @@ export function MessageItem({ message, streaming, isLast, onRegenerate }: Messag
         )
       )}
 
-      {message.error && (
+      {message.status === "error" && (
         <div className="mt-3 flex items-start gap-2.5 rounded-xl border border-danger/40 px-4 py-3 text-sm">
           <TriangleAlert size={16} className="mt-0.5 shrink-0 text-danger" />
           <div className="min-w-0">
-            <p>{message.error}</p>
-            {isLast && (
+            <p>{message.error ?? "The reply couldn't be generated."}</p>
+            {isLast && canRegenerate && (
               <button type="button" onClick={onRegenerate} className="mt-1 font-medium underline underline-offset-2">
                 Try again
               </button>
@@ -147,9 +150,9 @@ export function MessageItem({ message, streaming, isLast, onRegenerate }: Messag
         </div>
       )}
 
-      {message.stopped && <p className="mt-2 text-sm text-muted">Stopped</p>}
+      {message.status === "stopped" && <p className="mt-2 text-sm text-muted">Stopped</p>}
 
-      {!streaming && !message.error && (message.content || isLast) && (
+      {!streaming && message.status !== "error" && (message.content || isLast) && (
         <div
           className={[
             "mt-1 -ml-1.5 flex gap-0.5 transition-opacity",
@@ -161,7 +164,7 @@ export function MessageItem({ message, streaming, isLast, onRegenerate }: Messag
               {copied ? <Check size={16} /> : <Copy size={16} />}
             </ActionButton>
           )}
-          {isLast && (
+          {isLast && canRegenerate && (
             <ActionButton label="Regenerate" onClick={onRegenerate}>
               <RotateCw size={16} />
             </ActionButton>

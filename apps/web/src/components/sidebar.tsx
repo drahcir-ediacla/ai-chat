@@ -63,7 +63,8 @@ export function SidebarFallback() {
 export function Sidebar() {
   const {
     conversations,
-    ready,
+    status,
+    reload,
     sidebarCollapsed,
     setSidebarCollapsed,
     setMobileSidebarOpen,
@@ -80,6 +81,7 @@ export function Sidebar() {
     }
   }, [pathname, setMobileSidebarOpen]);
 
+  const ready = status === "ready";
   const groups = ready && conversations.length > 0 ? groupByAge(conversations) : [];
 
   return (
@@ -118,6 +120,14 @@ export function Sidebar() {
       </div>
 
       <nav className="flex-1 overflow-y-auto px-3 pb-4">
+        {status === "error" && (
+          <div className="px-2.5 py-3 text-sm text-muted">
+            <p>Couldn&apos;t load your chats.</p>
+            <button type="button" onClick={reload} className="mt-1 font-medium text-fg underline underline-offset-2">
+              Try again
+            </button>
+          </div>
+        )}
         {ready && conversations.length === 0 && (
           <p className="px-2.5 py-3 text-sm text-muted">Your chats will show up here.</p>
         )}
@@ -132,10 +142,6 @@ export function Sidebar() {
           </section>
         ))}
       </nav>
-
-      <p className="border-t border-line px-5 py-3 text-xs text-muted">
-        Chats are saved in this browser.
-      </p>
     </SidebarFrame>
   );
 }

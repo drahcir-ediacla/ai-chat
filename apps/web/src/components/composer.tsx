@@ -4,7 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowUp, Square } from "lucide-react";
 
 interface ComposerProps {
-  onSend: (text: string) => boolean;
+  /** Resolves to false if the message couldn't be sent, which puts the text back. */
+  onSend: (text: string) => Promise<boolean>;
   onStop: () => void;
   streaming: boolean;
   disabled?: boolean;
@@ -30,9 +31,11 @@ export function Composer({ onSend, onStop, streaming, disabled, placeholder, aut
 
   const canSend = text.trim().length > 0 && !streaming && !disabled;
 
-  function submit() {
+  async function submit() {
     if (!canSend) return;
-    if (onSend(text)) setText("");
+    const sent = text;
+    setText(""); // clear straight away; restore if sending fails
+    if (!(await onSend(sent))) setText(sent);
   }
 
   return (

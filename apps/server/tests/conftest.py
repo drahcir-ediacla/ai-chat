@@ -9,7 +9,7 @@ from sqlalchemy.pool import NullPool
 
 from app import models  # noqa: F401
 from app.config import get_settings
-from app.database import Base, get_session
+from app.database import Base, get_session_factory
 from app.main import app
 
 TEST_DATABASE_URL = get_settings().test_database_url
@@ -28,19 +28,18 @@ def _create_schema():
 
 
 @pytest.fixture
-async def client() -> AsyncIterator[AsyncClient]:
+async def session_factory() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
     engine = create_async_engine(TEST_DATABASE_URL, poolclass=NullPool)
-    session_factory = async_sessionmaker(engine, expire_on_commit=False)
-
-    async def override_get_session() -> AsyncIterator[AsyncSession]:
-        async with session_factory() as session:
-            yield session
-
-    app.dependency_overrides[get_session] = override_get_session
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-        yield ac
-    app.dependency_overrides.clear()
+    yield async_sessionmaker(engine, expire_on_commit=False)
 
     async with engine.begin() as conn:
         await conn.execute(text("TRUNCATE messages, conversations CASCADE"))
     await engine.dispose()
+
+
+@pytest.fixture
+async def client(session_factory) -> AsyncIterator[AsyncClient]:
+    app.dependency_overrides[get_session_factory] = lambda: session_factory
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        yield ac
+    app.dependency_overrides.clear()

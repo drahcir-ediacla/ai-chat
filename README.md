@@ -4,8 +4,8 @@ A learning project: a ChatGPT-style chatbot running open-weight models locally w
 
 | App | Path | Stack | Status |
 |---|---|---|---|
-| Web UI | [`apps/web`](apps/web) | Next.js 16, React 19, Tailwind 4 | Working: streams replies from Ollama, saves chats in the browser |
-| API server | [`apps/server`](apps/server) | FastAPI, PostgreSQL, SQLAlchemy, Alembic | Stores conversations and messages; Ollama not wired in yet |
+| Web UI | [`apps/web`](apps/web) | Next.js 16, React 19, Tailwind 4 | Chat UI; talks to the API server |
+| API server | [`apps/server`](apps/server) | FastAPI, PostgreSQL, SQLAlchemy, Alembic | Stores chats in Postgres, streams replies from Ollama |
 
 ## Prerequisites
 
@@ -15,23 +15,34 @@ A learning project: a ChatGPT-style chatbot running open-weight models locally w
 
 ## Run
 
-```powershell
-# Web UI: http://localhost:3000
-cd apps/web
-npm install
-npm run dev
+With Ollama running, start everything from the repo root:
 
-# API server: http://localhost:8000/docs
-cd apps/server
-docker compose up -d
-.venv\Scripts\activate
-alembic upgrade head
-fastapi dev app/main.py
+```powershell
+npm run dev
 ```
 
-Each app's README has the details.
+This starts Postgres in Docker (if it isn't already running), then runs the API server
+(http://localhost:8000/docs) and the web UI (http://localhost:3000) in one terminal, with
+output labelled `[api]` and `[web]`. Ctrl+C stops both. To run just one, use
+`npm run dev:api` or `npm run dev:web`.
 
-## Next
+`dev:api` uses the Windows virtualenv path (`.venv\Scripts\python`). On macOS or Linux,
+change it to `.venv/bin/python` in `package.json`.
 
-Connect the web UI to the API server: generate and stream replies in the server, store chats in
-Postgres, and point the UI's storage module (`apps/web/src/lib/storage.ts`) at the API.
+### First-time setup
+
+```powershell
+npm install                          # repo root: installs concurrently
+cd apps/web; npm install; cd ../..
+
+cd apps/server                       # see apps/server/README.md for the venv and .env
+docker compose up -d
+.venv\Scripts\alembic upgrade head
+cd ../..
+```
+
+Run `alembic upgrade head` again whenever you pull new migrations.
+
+The web UI reads `NEXT_PUBLIC_API_URL`
+(default `http://localhost:8000`), and the server must allow `http://localhost:3000` in
+`CORS_ORIGINS` (it does in `.env.example`). Each app's README has the details.

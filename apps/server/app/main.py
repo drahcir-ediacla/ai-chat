@@ -3,14 +3,17 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import conversations, health
+from app.api import conversations, health, models
 from app.config import get_settings
 from app.database import engine
+from app.ollama import OllamaClient
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.ollama = OllamaClient(get_settings().ollama_url)
     yield
+    await app.state.ollama.aclose()
     await engine.dispose()
 
 
@@ -29,6 +32,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(conversations.router, prefix="/api/v1")
+    app.include_router(models.router, prefix="/api/v1")
     return app
 
 

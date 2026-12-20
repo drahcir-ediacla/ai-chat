@@ -3,7 +3,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.models import Role
+from app.models import MessageStatus, Role
 
 
 class ConversationCreate(BaseModel):
@@ -28,6 +28,10 @@ class MessageRead(BaseModel):
     conversation_id: uuid.UUID
     role: Role
     content: str
+    model: str | None = None
+    thinking: str | None = None
+    status: MessageStatus = MessageStatus.COMPLETE
+    error: str | None = None
     created_at: datetime
 
 
@@ -43,3 +47,25 @@ class ConversationRead(BaseModel):
 
 class ConversationDetail(ConversationRead):
     messages: list[MessageRead]
+
+
+class ChatRequest(BaseModel):
+    """Send a user message and stream the reply."""
+
+    content: str = Field(min_length=1)
+    # Overrides (and replaces) the conversation's model.
+    model: str | None = Field(default=None, max_length=100)
+
+
+class RegenerateRequest(BaseModel):
+    model: str | None = Field(default=None, max_length=100)
+
+
+class ModelInfo(BaseModel):
+    name: str
+    parameter_size: str | None = None
+    capabilities: list[str] = []
+
+
+class ModelList(BaseModel):
+    models: list[ModelInfo]

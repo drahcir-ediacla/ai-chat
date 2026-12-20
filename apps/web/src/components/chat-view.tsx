@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowDown, Menu, PanelLeftOpen, SquarePen } from "lucide-react";
+import { ArrowDown, Menu, PanelLeftOpen, RotateCw, SquarePen } from "lucide-react";
 import { useChat } from "./chat-provider";
 import { Composer } from "./composer";
 import { MessageItem } from "./message-item";
@@ -12,7 +12,11 @@ import { ModelPicker } from "./model-picker";
 export function ChatView({ conversationId }: { conversationId: string | null }) {
   const {
     conversations,
-    ready,
+    status,
+    error,
+    reload,
+    openConversation,
+    isMissing,
     model,
     modelsError,
     streamingId,
@@ -30,9 +34,14 @@ export function ChatView({ conversationId }: { conversationId: string | null }) 
   const isStreaming = streamingId !== null && streamingId === conversationId;
   const busy = streamingId !== null;
 
+  // Fetch this chat's messages the first time it's opened.
+  useEffect(() => {
+    if (conversationId && status === "ready") openConversation(conversationId);
+  }, [conversationId, status, openConversation]);
+
   const handleSend = useCallback(
-    (text: string) => {
-      const id = sendMessage(conversationId, text);
+    async (text: string) => {
+      const id = await sendMessage(conversationId, text);
       if (!id) return false;
       if (id !== conversationId) router.push(`/c/${id}`);
       return true;
@@ -61,17 +70,93 @@ export function ChatView({ conversationId }: { conversationId: string | null }) 
   const lastMessage = messages.at(-1);
   useLayoutEffect(() => {
     if (stick.current) scrollToBottom();
-  }, [lastMessage?.content, lastMessage?.thinking, messages.length, isStreaming]);
+  }, [lastMessage?.content, lastMessage?.thinking, lastMessage?.status, messages.length]);
 
-  // Opening a chat always starts at the latest message.
+  // Opening a chat (and its messages arriving) always starts at the latest message.
+  const messagesLoaded = conversation?.messages !== undefined;
   useEffect(() => {
     stick.current = true;
     scrollToBottom();
-  }, [conversationId]);
+  }, [conversationId, messagesLoaded]);
 
-  const notFound = ready && conversationId !== null && !conversation;
+  const notFound = conversationId !== null && isMissing(conversationId);
+  const loadingMessages = conversationId !== null && !notFound && conversation?.messages === undefined;
   const empty = messages.length === 0;
   const lastUserIndex = messages.findLastIndex((m) => m.role === "user");
+
+  let body: React.ReactNode;
+  if (status === "error") {
+    body = (
+      <CenteredNotice title="Can't load your chats" detail={error}>
+        <button
+          type="button"
+          onClick={reload}
+          className="mt-2 inline-flex items-center gap-2 rounded-full bg-primary px-4 py-2 text-sm font-medium text-primary-fg"
+        >
+          <RotateCw size={15} /> Try again
+        </button>
+      </CenteredNotice>
+    );
+  } else if (notFound) {
+    body = (
+      <CenteredNotice title="This chat isn't here" detail="It may have been deleted.">
+        <Link href="/" className="mt-2 rounded-full bg-primary px-4 py-2 text-sm font-medium text-primary-fg">
+          Start a new chat
+        </Link>
+      </CenteredNotice>
+    );
+  } else if (status === "loading" || loadingMessages) {
+    body = <div className="flex-1" aria-busy="true" />;
+  } else if (empty) {
+    body = (
+      <div className="flex flex-1 flex-col items-center justify-center px-4 pb-[12vh]">
+        <div className="w-full max-w-3xl">
+          <h1 className="mb-7 text-center text-[28px] font-medium tracking-tight">What can I help with?</h1>
+          <Composer onSend={handleSend} onStop={stop} streaming={false} disabled={!model || busy} autoFocus />
+          <StatusLine model={model} error={modelsError} />
+        </div>
+      </div>
+    );
+  } else {
+    body = (
+      <>
+        <div ref={scrollRef} onScroll={onScroll} className="flex-1 overflow-y-auto">
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-8 px-4 pt-4 pb-10">
+            {messages.map((m, i) => (
+              <MessageItem
+                key={m.id}
+                message={m}
+                isLast={m.role === "assistant" && i === messages.length - 1 && i > lastUserIndex}
+                canRegenerate={!busy && !!model}
+                onRegenerate={() => conversationId && regenerate(conversationId)}
+              />
+            ))}
+          </div>
+        </div>
+
+        <div className="relative mx-auto w-full max-w-3xl px-4 pb-3">
+          {!atBottom && (
+            <button
+              type="button"
+              onClick={() => scrollToBottom("smooth")}
+              className="absolute -top-12 left-1/2 grid size-9 -translate-x-1/2 place-items-center rounded-full border border-line bg-app shadow-md"
+              aria-label="Scroll to latest message"
+            >
+              <ArrowDown size={18} />
+            </button>
+          )}
+          <Composer
+            onSend={handleSend}
+            onStop={stop}
+            streaming={isStreaming}
+            disabled={!model || (busy && !isStreaming)}
+            autoFocus
+          />
+          <StatusLine model={model} error={modelsError} />
+        </div>
+      </>
+    );
+  }
 
   return (
     <>
@@ -107,72 +192,18 @@ export function ChatView({ conversationId }: { conversationId: string | null }) 
         )}
         <ModelPicker />
       </header>
-
-      {notFound ? (
-        <div className="flex flex-1 flex-col items-center justify-center gap-3 px-4 text-center">
-          <h1 className="text-2xl font-semibold">This chat isn&apos;t here</h1>
-          <p className="text-muted">It may have been deleted, or it was saved in a different browser.</p>
-          <Link href="/" className="mt-2 rounded-full bg-primary px-4 py-2 text-sm font-medium text-primary-fg">
-            Start a new chat
-          </Link>
-        </div>
-      ) : empty ? (
-        <div className="flex flex-1 flex-col items-center justify-center px-4 pb-[12vh]">
-          {ready && (
-            <div className="w-full max-w-3xl">
-              <h1 className="mb-7 text-center text-[28px] font-medium tracking-tight">
-                What can I help with?
-              </h1>
-              <Composer
-                onSend={handleSend}
-                onStop={stop}
-                streaming={false}
-                disabled={!model || busy}
-                autoFocus
-              />
-              <StatusLine model={model} error={modelsError} />
-            </div>
-          )}
-        </div>
-      ) : (
-        <>
-          <div ref={scrollRef} onScroll={onScroll} className="flex-1 overflow-y-auto">
-            <div className="mx-auto flex w-full max-w-3xl flex-col gap-8 px-4 pt-4 pb-10">
-              {messages.map((m, i) => (
-                <MessageItem
-                  key={m.id}
-                  message={m}
-                  streaming={isStreaming && i === messages.length - 1}
-                  isLast={m.role === "assistant" && i === messages.length - 1 && i > lastUserIndex}
-                  onRegenerate={() => conversationId && regenerate(conversationId)}
-                />
-              ))}
-            </div>
-          </div>
-
-          <div className="relative mx-auto w-full max-w-3xl px-4 pb-3">
-            {!atBottom && (
-              <button
-                type="button"
-                onClick={() => scrollToBottom("smooth")}
-                className="absolute -top-12 left-1/2 grid size-9 -translate-x-1/2 place-items-center rounded-full border border-line bg-app shadow-md"
-                aria-label="Scroll to latest message"
-              >
-                <ArrowDown size={18} />
-              </button>
-            )}
-            <Composer
-              onSend={handleSend}
-              onStop={stop}
-              streaming={isStreaming}
-              disabled={!model || (busy && !isStreaming)}
-              autoFocus
-            />
-            <StatusLine model={model} error={modelsError} />
-          </div>
-        </>
-      )}
+      {body}
     </>
+  );
+}
+
+function CenteredNotice({ title, detail, children }: { title: string; detail?: string; children?: React.ReactNode }) {
+  return (
+    <div className="flex flex-1 flex-col items-center justify-center gap-3 px-4 pb-[12vh] text-center">
+      <h1 className="text-2xl font-semibold">{title}</h1>
+      {detail && <p className="max-w-md text-muted">{detail}</p>}
+      {children}
+    </div>
   );
 }
 
